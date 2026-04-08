@@ -2,6 +2,8 @@ import asyncio
 import os
 import pandas as pd
 import numpy as np
+import websockets
+import json
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -14,6 +16,8 @@ from sklearn.ensemble import GradientBoostingClassifier
 
 # 1. Load Credentials from .env
 load_dotenv()
+DERIV_APP_ID = os.getenv("DERIV_APP_ID")
+DERIV_TOKEN = os.getenv("DERIV_TOKEN")
 SSID = os.getenv("POCKET_OPTION_SSID")  # Must match .env
 BOT_TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("6625719267")
@@ -21,11 +25,17 @@ SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 URL = "wss://ws.pocketoption.com/socket.io/?EIO=4&transport=websocket"
 
-
 # ================= Initialize clients =================
+DERIV_APP_ID = os.getenv("DERIV_APP_ID")
+DERIV_TOKEN = os.getenv("DERIV_TOKEN")
+
+DERIV_URL = f"wss://ws.derivws.com/websockets/v3?app_id={DERIV_APP_ID}"
+
+ws = None  # global connection
 api = PocketOptionClient()
 tg_bot = Bot(token=BOT_TOKEN)
 db = create_client(SUPABASE_URL, SUPABASE_KEY)
+
 
 # ---------------- AUTO CHAT ID ----------------
 async def get_chat_id():
@@ -84,16 +94,93 @@ MIN_CONFIDENCE = 0.90
 semaphore = asyncio.Semaphore(10)  # limit to 10 parallel requests
 
 
-# --- SYMBOL LIST ---
-SYMBOLS = [
-    "EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc", "USDCAD_otc",
-    "EURGBP_otc", "EURJPY_otc", "GBPJPY_otc", "AUDJPY_otc", "NZDUSD_otc",
-    "USDCHF_otc", "EURAUD_otc", "GBPAUD_otc", "CADJPY_otc", "CHFJPY_otc",
-    "EURCAD_otc", "GBPCAD_otc", "NZDJPY_otc", "AUDCAD_otc", "AUDCHF_otc",
-    "AAPL_otc", "MSFT_otc", "TSLA_otc", "AMZN_otc", "GOOG_otc", 
-    "NVDA_otc", "NFLX_otc", "INTC_otc", "FB_otc", "V_otc",
-    "XAUUSD_otc", "XAGUSD_otc", "UKBRENT_otc", "USCRUDE_otc"
-]
+# ==========================
+# SYMBOL MAP (POCKET → DERIV)
+# ==========================
+
+SYMBOLS = {
+    # ==========================
+    # FOREX (Major & Minor)
+    # ==========================
+    "EURUSD_otc": "frxEURUSD",
+    "GBPUSD_otc": "frxGBPUSD",
+    "USDJPY_otc": "frxUSDJPY",
+    "AUDUSD_otc": "frxAUDUSD",
+    "USDCAD_otc": "frxUSDCAD",
+    "USDCHF_otc": "frxUSDCHF",
+    "NZDUSD_otc": "frxNZDUSD",
+
+    "EURGBP_otc": "frxEURGBP",
+    "EURJPY_otc": "frxEURJPY",
+    "GBPJPY_otc": "frxGBPJPY",
+    "EURCHF_otc": "frxEURCHF",
+    "EURAUD_otc": "frxEURAUD",
+    "EURNZD_otc": "frxEURNZD",
+    "EURCAD_otc": "frxEURCAD",
+
+    "GBPAUD_otc": "frxGBPAUD",
+    "GBPCAD_otc": "frxGBPCAD",
+    "GBPCHF_otc": "frxGBPCHF",
+    "GBPNZD_otc": "frxGBPNZD",
+
+    "AUDJPY_otc": "frxAUDJPY",
+    "AUDCAD_otc": "frxAUDCAD",
+    "AUDCHF_otc": "frxAUDCHF",
+    "AUDNZD_otc": "frxAUDNZD",
+
+    "CADJPY_otc": "frxCADJPY",
+    "CADCHF_otc": "frxCADCHF",
+    "CHFJPY_otc": "frxCHFJPY",
+    "NZDJPY_otc": "frxNZDJPY",
+
+    # ==========================
+    # EXOTIC FOREX
+    # ==========================
+    "USDTRY_otc": "frxUSDTRY",
+    "USDZAR_otc": "frxUSDZAR",
+    "USDMXN_otc": "frxUSDMXN",
+    "USDSEK_otc": "frxUSDSEK",
+    "USDNOK_otc": "frxUSDNOK",
+
+    "EURTRY_otc": "frxEURTRY",
+    "EURZAR_otc": "frxEURZAR",
+    "EURMXN_otc": "frxEURMXN",
+
+    "GBPTRY_otc": "frxGBPTRY",
+    "GBPZAR_otc": "frxGBPZAR",
+    "GBPMXN_otc": "frxGBPMXN",
+
+    # ==========================
+    # CRYPTO
+    # ==========================
+    "BTCUSDT": "cryBTCUSD",
+    "ETHUSDT": "cryETHUSD",
+    "BNBUSDT": "cryBNBUSD",
+    "XRPUSDT": "cryXRPUSD",
+    "LTCUSDT": "cryLTCUSD",
+    "ADAUSDT": "cryADAUSD",
+    "SOLUSDT": "crySOLUSD",
+    "DOTUSDT": "cryDOTUSD",
+    "DOGEUSDT": "cryDOGEUSD",
+    "MATICUSDT": "cryMATICUSD",
+    "TRXUSDT": "cryTRXUSD",
+    "AVAXUSDT": "cryAVAXUSD",
+
+    # OTC-style crypto aliases
+    "BTCUSD_otc": "cryBTCUSD",
+    "ETHUSD_otc": "cryETHUSD",
+    "LTCUSD_otc": "cryLTCUSD",
+    "XRPUSD_otc": "cryXRPUSD",
+    "BNBUSD_otc": "cryBNBUSD",
+
+    # ==========================
+    # COMMODITIES
+    # ==========================
+    "XAUUSD_otc": "frxXAUUSD",
+    "XAGUSD_otc": "frxXAGUSD",
+    "WTI_otc": "frxUSOIL",
+    "BRENT_otc": "frxUKOIL",
+}
 
 # ---------------- PERFORMANCE TRACKER ----------------
 class PerformanceTracker:
@@ -240,7 +327,7 @@ async def get_signals():
 
             return None
 
-    tasks = [analyze_symbol(ai, symbol) for symbol in SYMBOLS]
+    tasks = [analyze_symbol(ai, symbol) for symbol in SYMBOLS.keys()]
 
     results = await asyncio.gather(*tasks)
 
